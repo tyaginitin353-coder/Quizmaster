@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -e
-cd "$(dirname "$0")"
-mkdir -p data
-javac -d . src/QuizCraftServer.java
-java -cp . QuizCraftServer
+echo "Starting QuizCraft Server (Review 2)..."
+mkdir -p out
+javac -d out src/QuizCraftServer.java
+java -cp out QuizCraftServer

@@ -1,123 +1,308 @@
 import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
-import java.io.*;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.InetSocketAddress;
-import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.*;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.*;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
-/** QuizCraft Review 1 prototype: Java HTTP server + HTML/CSS/JavaScript client. */
 public class QuizCraftServer {
-    private static final int PORT = 8090;
-    private static final Path ROOT = Paths.get("web").toAbsolutePath().normalize();
-    private static final Path DATA_DIR = Paths.get("data");
-    private static final Path STORE = DATA_DIR.resolve("quizcraft-store.bin");
-    private static Map<String,Object> state;
+    private static final int PORT = 8080;
+    private static final Map<String, List<Question>> QUIZZES = new ConcurrentHashMap<>();
+    private static final Map<String, QuizSession> SESSIONS = new ConcurrentHashMap<>();
+    private static final AtomicInteger SESSION_COUNTER = new AtomicInteger(1);
 
-    public static void main(String[] args) throws Exception {
-        Files.createDirectories(DATA_DIR);
-        state = loadState();
-        HttpServer server = HttpServer.create(new InetSocketAddress(PORT), 0);
-        server.createContext("/api/", QuizCraftServer::api);
-        server.createContext("/", QuizCraftServer::staticFile);
-        server.setExecutor(Executors.newFixedThreadPool(8));
-        server.start();
-        System.out.println("QuizCraft is running at http://localhost:" + PORT);
-        System.out.println("Demo prototype only. Do not expose this server to the public internet.");
-    }
+    static class Question {
+        final String id;
+        final String topic;
+        final String prompt;
+        final List<String> options;
+        final int correctIndex;
 
-    @SuppressWarnings("unchecked")
-    private static synchronized Map<String,Object> loadState() {
-        if (Files.exists(STORE)) {
-            try (ObjectInputStream in = new ObjectInputStream(Files.newInputStream(STORE))) {
-                Object o = in.readObject(); if (o instanceof Map) return (Map<String,Object>)o;
-            } catch (Exception e) { System.err.println("Could not read store; loading demo data: " + e.getMessage()); }
+        Question(String id, String topic, String prompt, List<String> options, int correctIndex) {
+            this.id = id;
+            this.topic = topic;
+            this.prompt = prompt;
+            this.options = options;
+            this.correctIndex = correctIndex;
         }
-        Map<String,Object> s = new LinkedHashMap<>();
-        List<Map<String,Object>> users = new ArrayList<>();
-        users.add(map("id", "U1", "name", "Aarav Sharma", "email", "admin@quizcraft.demo", "role", "Admin", "active", true));
-        users.add(map("id", "U2", "name", "Priya Verma", "email", "creator@quizcraft.demo", "role", "Quiz Creator", "active", true));
-        users.add(map("id", "U3", "name", "Demo Participant", "email", "participant@quizcraft.demo", "role", "Participant", "active", true));
-        List<Map<String,Object>> quizzes = new ArrayList<>();
-        quizzes.add(quiz("Q1", "Java Fundamentals", "Core Java syntax, types and control flow", "Priya Verma", 5, "Approved", Arrays.asList(
-          question("Which keyword creates a subclass in Java?", "implements", "extends", "inherits", "super", "B", "The extends keyword establishes class inheritance."),
-          question("Which is not a primitive Java type?", "int", "boolean", "String", "double", "C", "String is a class, not a primitive type."),
-          question("Which method is the usual Java program entry point?", "start()", "run()", "main()", "init()", "C", "The standard entry point is public static void main(String[] args)."),
-          question("Which collection does not allow duplicate elements?", "ArrayList", "HashSet", "LinkedList", "Vector", "B", "A Set models unique elements."),
-          question("What does JVM stand for?", "Java Variable Method", "Java Verified Machine", "Java Virtual Machine", "Joint Virtual Memory", "C", "JVM means Java Virtual Machine."))));
-        quizzes.add(quiz("Q2", "Object-Oriented Programming", "Classes, objects, inheritance and polymorphism", "Priya Verma", 5, "Approved", Arrays.asList(
-          question("A class is best described as a:", "Runtime object", "Blueprint for objects", "Loop structure", "Package manager", "B", "A class defines the state and behaviour of objects."),
-          question("Which concept hides internal implementation details?", "Encapsulation", "Compilation", "Iteration", "Casting", "A", "Encapsulation bundles state and methods and controls access."),
-          question("Method overloading is resolved mainly at:", "Compile time", "Run time only", "Installation", "Link download", "A", "Overloading uses compile-time method selection."),
-          question("Which keyword refers to the current object?", "parent", "this", "self", "current", "B", "this refers to the current instance."),
-          question("Java supports multiple inheritance of classes directly.", "True", "False", "Only for abstract classes", "Only for final classes", "B", "Java classes have single inheritance; interfaces can be multiple."))));
-        quizzes.add(quiz("Q3", "Advanced Java — Draft", "Creator-submitted quiz awaiting admin review", "Priya Verma", 3, "Pending", Arrays.asList(
-          question("Which interface represents a task that returns a result?", "Runnable", "Callable", "Serializable", "Cloneable", "B", "Callable.call() can return a result and throw exceptions."))));
-        s.put("users", users); s.put("quizzes", quizzes); s.put("attempts", new ArrayList<Map<String,Object>>());
-        s.put("messages", new ArrayList<Map<String,Object>>()); s.put("reminders", new ArrayList<Map<String,Object>>());
-        s.put("settings", map("platformName", "QuizCraft", "defaultDuration", 10, "passingPercent", 60, "maintenanceMode", false));
-        s.put("alerts", new ArrayList<>(Arrays.asList("Demo environment loaded", "Review pending quiz submissions before publishing")));
-        saveState(s); return s;
     }
-    private static Map<String,Object> question(String q,String a,String b,String c,String d,String correct,String explanation) {
-        return map("question",q,"options",Arrays.asList(a,b,c,d),"answer",correct,"explanation",explanation);
+
+    static class QuizSession {
+        final String sessionId;
+        final String participant;
+        final String topic;
+        final int totalQuestions;
+        int currentIndex = 0;
+        int score = 0;
+        final List<Map<String, Object>> history = new ArrayList<>();
+
+        QuizSession(String sessionId, String participant, String topic, int totalQuestions) {
+            this.sessionId = sessionId;
+            this.participant = participant;
+            this.topic = topic;
+            this.totalQuestions = totalQuestions;
+        }
     }
-    private static Map<String,Object> quiz(String id,String title,String description,String creator,int duration,String status,List<Map<String,Object>> questions) {
-        return map("id",id,"title",title,"description",description,"creator",creator,"duration",duration,"status",status,"questions",questions,"createdAt",new Date().toString());
+
+    public static void main(String[] args) throws IOException {
+        seedDefaultQuizzes();
+        HttpServer server = HttpServer.create(new InetSocketAddress(PORT), 0);
+        server.createContext("/", new StaticFileHandler(Paths.get("web")));
+        server.createContext("/api/health", new HealthHandler());
+        server.createContext("/api/quizzes", new QuizzesHandler());
+        server.createContext("/api/session/start", new StartSessionHandler());
+        server.createContext("/api/session/answer", new AnswerHandler());
+        server.setExecutor(null);
+        System.out.println("QuizCraft Review 2 Server running on http://localhost:" + PORT);
+        server.start();
     }
-    private static Map<String,Object> map(Object... pairs) { Map<String,Object> m = new LinkedHashMap<>(); for(int i=0;i<pairs.length;i+=2)m.put(String.valueOf(pairs[i]),pairs[i+1]); return m; }
-    private static synchronized void saveState(Map<String,Object> s) { try(ObjectOutputStream out = new ObjectOutputStream(Files.newOutputStream(STORE))) { out.writeObject(s); } catch(IOException e) { throw new RuntimeException(e); } }
-    private static void api(HttpExchange ex) throws IOException {
-        ex.getResponseHeaders().set("Cache-Control", "no-store");
-        try {
-            String path = ex.getRequestURI().getPath();
-            if ("GET".equalsIgnoreCase(ex.getRequestMethod()) && path.equals("/api/state")) { json(ex,200,state); return; }
-            if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) { json(ex,405,map("error","Method not allowed")); return; }
-            Map<String,String> p = parseForm(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
-            synchronized(QuizCraftServer.class) {
-                switch(path) {
-                    case "/api/quiz/create": createQuiz(p); break;
-                    case "/api/quiz/status": setQuizStatus(p); break;
-                    case "/api/quiz/delete": deleteQuiz(p); break;
-                    case "/api/user/create": createUser(p); break;
-                    case "/api/user/toggle": toggleUser(p); break;
-                    case "/api/attempt": addAttempt(p); break;
-                    case "/api/message": addMessage(p); break;
-                    case "/api/reminder": addReminder(p); break;
-                    case "/api/settings": updateSettings(p); break;
-                    default: json(ex,404,map("error","Unknown API route")); return;
-                }
-                saveState(state);
+
+    private static void seedDefaultQuizzes() {
+        List<Question> javaWeb = Arrays.asList(
+            new Question("JW-1", "Java Web",
+                "Which HTTP status code indicates a resource was successfully created?",
+                Arrays.asList("200 OK", "201 Created", "204 No Content", "400 Bad Request"), 1),
+            new Question("JW-2", "Java Web",
+                "Which interface represents an incoming HTTP request in Java web applications?",
+                Arrays.asList("HttpServletResponse", "HttpServletRequest", "FilterChain", "ServletContext"), 1),
+            new Question("JW-3", "Java Web",
+                "What is a primary benefit of stateless REST/JSON APIs in web backends?",
+                Arrays.asList("Eliminates TLS encryption", "Simplifies horizontal scaling", "Disables browser caching", "Replaces SQL databases"), 1),
+            new Question("JW-4", "Java Web",
+                "Which content type header indicates a JSON payload?",
+                Arrays.asList("text/plain", "application/json", "application/xml", "multipart/form-data"), 1)
+        );
+        QUIZZES.put("Java Web", javaWeb);
+
+        List<Question> oop = Arrays.asList(
+            new Question("OOP-1", "OOP & Design",
+                "Which principle restricts direct access to an object's internal state?",
+                Arrays.asList("Polymorphism", "Encapsulation", "Inheritance", "Abstraction"), 1),
+            new Question("OOP-2", "OOP & Design",
+                "Which collection allows thread-safe concurrent reads and writes in Java?",
+                Arrays.asList("HashMap", "ArrayList", "ConcurrentHashMap", "TreeSet"), 2),
+            new Question("OOP-3", "OOP & Design",
+                "What does composition favor over deep inheritance hierarchies?",
+                Arrays.asList("Tight coupling", "Flexible runtime behavior", "Global mutable state", "Duplicate code"), 1)
+        );
+        QUIZZES.put("OOP & Design", oop);
+    }
+
+    static class StaticFileHandler implements HttpHandler {
+        private final Path webRoot;
+        StaticFileHandler(Path webRoot) { this.webRoot = webRoot; }
+
+        @Override
+        public void handle(HttpExchange exchange) throws IOException {
+            if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+                sendJson(exchange, 405, "{\"error\":\"Method Not Allowed\"}");
+                return;
             }
-            json(ex,200,map("ok",true,"message","Saved successfully","state",state));
-        } catch(IllegalArgumentException e) { json(ex,400,map("error",e.getMessage())); }
-          catch(Exception e) { e.printStackTrace(); json(ex,500,map("error","Server error: " + e.getMessage())); }
+            String rawPath = exchange.getRequestURI().getPath();
+            String relPath = "/".equals(rawPath) ? "index.html" : rawPath.replaceFirst("^/+", "");
+            Path resolved = webRoot.resolve(relPath).normalize();
+            if (!resolved.startsWith(webRoot) || !Files.exists(resolved) || Files.isDirectory(resolved)) {
+                sendJson(exchange, 404, "{\"error\":\"Not Found\"}");
+                return;
+            }
+            byte[] bytes = Files.readAllBytes(resolved);
+            exchange.getResponseHeaders().set("Content-Type", contentTypeFor(resolved.toString()));
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (OutputStream os = exchange.getResponseBody()) { os.write(bytes); }
+        }
+
+        private String contentTypeFor(String file) {
+            if (file.endsWith(".html")) return "text/html; charset=utf-8";
+            if (file.endsWith(".css")) return "text/css; charset=utf-8";
+            if (file.endsWith(".js")) return "application/javascript; charset=utf-8";
+            return "application/octet-stream";
+        }
     }
-    @SuppressWarnings("unchecked") private static List<Map<String,Object>> list(String key) { return (List<Map<String,Object>>)state.get(key); }
-    private static String req(Map<String,String> p,String k) { String v=p.getOrDefault(k,"").trim(); if(v.isEmpty()) throw new IllegalArgumentException("Please provide " + k + "."); return v; }
-    private static void createQuiz(Map<String,String> p) {
-        String title=req(p,"title"), creator=req(p,"creator"), q=req(p,"question"), a=req(p,"a"), b=req(p,"b"), c=req(p,"c"), d=req(p,"d"), answer=req(p,"answer").toUpperCase();
-        if(!Arrays.asList("A","B","C","D").contains(answer)) throw new IllegalArgumentException("Correct answer must be A, B, C or D.");
-        int duration; try { duration=Integer.parseInt(req(p,"duration")); } catch(NumberFormatException e){throw new IllegalArgumentException("Duration must be a number.");}
-        if(duration<1||duration>120) throw new IllegalArgumentException("Duration must be between 1 and 120 minutes.");
-        List<Map<String,Object>> qs=new ArrayList<>(); qs.add(question(q,a,b,c,d,answer,p.getOrDefault("explanation","Review the concept and try again.")));
-        String id="Q"+(System.currentTimeMillis()%100000000);
-        list("quizzes").add(quiz(id,title,p.getOrDefault("description","Java programming quiz"),creator,duration,"Pending",qs));
-        ((List<Object>)state.get("alerts")).add("New quiz submitted for review: "+title);
+
+    static class HealthHandler implements HttpHandler {
+        @Override
+        public void handle(HttpExchange exchange) throws IOException {
+            sendJson(exchange, 200, "{\"status\":\"ok\",\"review\":\"Review 2\",\"topics\":" + QUIZZES.size() + "}");
+        }
     }
-    private static void setQuizStatus(Map<String,String> p) { String id=req(p,"id"), status=req(p,"status"); if(!status.equals("Approved")&&!status.equals("Rejected")&&!status.equals("Pending"))throw new IllegalArgumentException("Invalid status."); for(Map<String,Object> q:list("quizzes"))if(id.equals(q.get("id"))){q.put("status",status);((List<Object>)state.get("alerts")).add("Quiz '"+q.get("title")+"' marked "+status);return;} throw new IllegalArgumentException("Quiz not found."); }
-    private static void deleteQuiz(Map<String,String> p) { String id=req(p,"id"); if(!list("quizzes").removeIf(q->id.equals(q.get("id"))))throw new IllegalArgumentException("Quiz not found."); }
-    private static void createUser(Map<String,String> p) { String name=req(p,"name"),email=req(p,"email"),role=req(p,"role"); if(!Arrays.asList("Admin","Quiz Creator","Participant").contains(role))throw new IllegalArgumentException("Invalid role."); for(Map<String,Object> u:list("users"))if(email.equalsIgnoreCase(String.valueOf(u.get("email"))))throw new IllegalArgumentException("Email already exists."); list("users").add(map("id","U"+(System.currentTimeMillis()%100000000),"name",name,"email",email,"role",role,"active",true)); }
-    private static void toggleUser(Map<String,String> p) { String id=req(p,"id"); for(Map<String,Object> u:list("users"))if(id.equals(u.get("id"))){u.put("active",!Boolean.TRUE.equals(u.get("active")));return;} throw new IllegalArgumentException("User not found."); }
-    private static void addAttempt(Map<String,String> p) { String user=req(p,"user"),qid=req(p,"quizId"); int score,total; try{score=Integer.parseInt(req(p,"score"));total=Integer.parseInt(req(p,"total"));}catch(NumberFormatException e){throw new IllegalArgumentException("Invalid score.");} if(total<1||score<0||score>total)throw new IllegalArgumentException("Score is out of range."); String title="Quiz"; for(Map<String,Object> q:list("quizzes"))if(qid.equals(q.get("id"))){title=String.valueOf(q.get("title"));break;} list("attempts").add(map("id","A"+(System.currentTimeMillis()%100000000),"user",user,"quizId",qid,"quizTitle",title,"score",score,"total",total,"percent",Math.round(score*100.0/total),"submittedAt",new Date().toString())); }
-    private static void addMessage(Map<String,String> p) { list("messages").add(map("id","M"+(System.currentTimeMillis()%100000000),"sender",req(p,"sender"),"recipient",p.getOrDefault("recipient","Quiz Creator"),"body",req(p,"body"),"createdAt",new Date().toString())); }
-    private static void addReminder(Map<String,String> p) { list("reminders").add(map("id","R"+(System.currentTimeMillis()%100000000),"user",req(p,"user"),"text",req(p,"text"),"createdAt",new Date().toString())); }
-    private static void updateSettings(Map<String,String> p) { Map<String,Object> s=(Map<String,Object>)state.get("settings"); String name=req(p,"platformName"); int duration;try{duration=Integer.parseInt(req(p,"defaultDuration"));}catch(NumberFormatException e){throw new IllegalArgumentException("Default duration must be a number.");} if(duration<1||duration>120)throw new IllegalArgumentException("Default duration must be 1–120 minutes."); int pass;try{pass=Integer.parseInt(req(p,"passingPercent"));}catch(NumberFormatException e){throw new IllegalArgumentException("Passing percentage must be a number.");}if(pass<0||pass>100)throw new IllegalArgumentException("Passing percentage must be 0–100.");s.put("platformName",name);s.put("defaultDuration",duration);s.put("passingPercent",pass);s.put("maintenanceMode","true".equals(p.get("maintenanceMode"))); }
-    private static Map<String,String> parseForm(String body) throws UnsupportedEncodingException { Map<String,String> m=new HashMap<>(); for(String part:body.split("&")){String[] kv=part.split("=",2);m.put(URLDecoder.decode(kv[0],"UTF-8"),kv.length>1?URLDecoder.decode(kv[1],"UTF-8"):"");}return m; }
-    private static void json(HttpExchange ex,int code,Object o)throws IOException { byte[] b=toJson(o).getBytes(StandardCharsets.UTF_8);ex.getResponseHeaders().set("Content-Type","application/json; charset=utf-8");ex.sendResponseHeaders(code,b.length);try(OutputStream out=ex.getResponseBody()){out.write(b);} }
-    private static String toJson(Object o) { if(o==null)return "null"; if(o instanceof String)return "\""+escape((String)o)+"\"";if(o instanceof Number||o instanceof Boolean)return String.valueOf(o);if(o instanceof Map){StringJoiner j=new StringJoiner(",","{","}");((Map<?,?>)o).forEach((k,v)->j.add(toJson(String.valueOf(k))+":"+toJson(v)));return j.toString();}if(o instanceof Iterable){StringJoiner j=new StringJoiner(",","[","]");for(Object x:(Iterable<?>)o)j.add(toJson(x));return j.toString();}return toJson(String.valueOf(o)); }
-    private static String escape(String s) { return s.replace("\\","\\\\").replace("\"","\\\"").replace("\n","\\n").replace("\r","\\r").replace("\t","\\t"); }
-    private static void staticFile(HttpExchange ex)throws IOException { String path=ex.getRequestURI().getPath();if(path.equals("/"))path="/index.html";Path file=ROOT.resolve(path.substring(1)).normalize();if(!file.startsWith(ROOT)||!Files.exists(file)||Files.isDirectory(file)){byte[] b="Not found".getBytes(StandardCharsets.UTF_8);ex.sendResponseHeaders(404,b.length);try(OutputStream o=ex.getResponseBody()){o.write(b);}return;}String type=file.toString().endsWith(".html")?"text/html; charset=utf-8":file.toString().endsWith(".css")?"text/css; charset=utf-8":file.toString().endsWith(".js")?"application/javascript; charset=utf-8":"application/octet-stream";ex.getResponseHeaders().set("Content-Type",type);byte[] b=Files.readAllBytes(file);ex.sendResponseHeaders(200,b.length);try(OutputStream o=ex.getResponseBody()){o.write(b);} }
+
+    static class QuizzesHandler implements HttpHandler {
+        @Override
+        public void handle(HttpExchange exchange) throws IOException {
+            List<String> topics = new ArrayList<>(QUIZZES.keySet());
+            Collections.sort(topics);
+            StringBuilder sb = new StringBuilder("{\"topics\":[");
+            for (int i = 0; i < topics.size(); i++) {
+                if (i > 0) sb.append(",");
+                String t = topics.get(i);
+                sb.append("{\"name\":\"").append(escape(t)).append("\",\"questionCount\":").append(QUIZZES.get(t).size()).append("}");
+            }
+            sb.append("]}");
+            sendJson(exchange, 200, sb.toString());
+        }
+    }
+
+    static class StartSessionHandler implements HttpHandler {
+        @Override
+        public void handle(HttpExchange exchange) throws IOException {
+            if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+                sendJson(exchange, 405, "{\"error\":\"Use POST\"}");
+                return;
+            }
+            String body = readBody(exchange.getRequestBody());
+            Map<String, String> params = parseSimpleJson(body);
+            String participant = params.getOrDefault("participant", "Student").trim();
+            if (participant.isEmpty()) participant = "Student";
+            String topic = params.getOrDefault("topic", "Java Web").trim();
+            List<Question> pool = QUIZZES.getOrDefault(topic, QUIZZES.get("Java Web"));
+            String sid = "SES-" + SESSION_COUNTER.getAndIncrement();
+            QuizSession session = new QuizSession(sid, participant, topic, pool.size());
+            SESSIONS.put(sid, session);
+            Question first = pool.get(0);
+            sendJson(exchange, 200, buildQuestionPayload(session, first, false, null));
+        }
+    }
+
+    static class AnswerHandler implements HttpHandler {
+        @Override
+        public void handle(HttpExchange exchange) throws IOException {
+            if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+                sendJson(exchange, 405, "{\"error\":\"Use POST\"}");
+                return;
+            }
+            String body = readBody(exchange.getRequestBody());
+            Map<String, String> params = parseSimpleJson(body);
+            String sid = params.getOrDefault("sessionId", "");
+            QuizSession session = SESSIONS.get(sid);
+            if (session == null) {
+                sendJson(exchange, 404, "{\"error\":\"Session not found\"}");
+                return;
+            }
+            List<Question> pool = QUIZZES.get(session.topic);
+            if (session.currentIndex >= pool.size()) {
+                sendJson(exchange, 200, buildCompletedPayload(session, null));
+                return;
+            }
+            int selected = -1;
+            try { selected = Integer.parseInt(params.getOrDefault("selectedIndex", "-1")); } catch (NumberFormatException ignored) {}
+
+            Question current = pool.get(session.currentIndex);
+            boolean isCorrect = (selected == current.correctIndex);
+            if (isCorrect) session.score++;
+
+            Map<String, Object> record = new LinkedHashMap<>();
+            record.put("questionId", current.id);
+            record.put("prompt", current.prompt);
+            record.put("selectedIndex", selected);
+            record.put("correctIndex", current.correctIndex);
+            record.put("correct", isCorrect);
+            session.history.add(record);
+            session.currentIndex++;
+
+            Map<String, Object> lastFeedback = new LinkedHashMap<>();
+            lastFeedback.put("correct", isCorrect);
+            lastFeedback.put("correctIndex", current.correctIndex);
+            lastFeedback.put("correctOption", current.options.get(current.correctIndex));
+
+            if (session.currentIndex < pool.size()) {
+                sendJson(exchange, 200, buildQuestionPayload(session, pool.get(session.currentIndex), true, lastFeedback));
+            } else {
+                sendJson(exchange, 200, buildCompletedPayload(session, lastFeedback));
+            }
+        }
+    }
+
+    private static String buildQuestionPayload(QuizSession s, Question q, boolean hasFeedback, Map<String, Object> fb) {
+        StringBuilder sb = new StringBuilder("{");
+        sb.append("\"completed\":false,");
+        sb.append("\"sessionId\":\"").append(escape(s.sessionId)).append("\",");
+        sb.append("\"participant\":\"").append(escape(s.participant)).append("\",");
+        sb.append("\"topic\":\"").append(escape(s.topic)).append("\",");
+        sb.append("\"questionNumber\":").append(s.currentIndex + 1).append(",");
+        sb.append("\"totalQuestions\":").append(s.totalQuestions).append(",");
+        sb.append("\"score\":").append(s.score).append(",");
+        sb.append("\"question\":{\"id\":\"").append(escape(q.id)).append("\",\"prompt\":\"").append(escape(q.prompt)).append("\",\"options\":[");
+        for (int i = 0; i < q.options.size(); i++) {
+            if (i > 0) sb.append(",");
+            sb.append("\"").append(escape(q.options.get(i))).append("\"");
+        }
+        sb.append("]}");
+        if (hasFeedback && fb != null) {
+            sb.append(",\"feedback\":{\"correct\":").append(fb.get("correct")).append(",\"correctIndex\":").append(fb.get("correctIndex")).append(",\"correctOption\":\"").append(escape(String.valueOf(fb.get("correctOption")))).append("\"}");
+        }
+        sb.append("}");
+        return sb.toString();
+    }
+
+    private static String buildCompletedPayload(QuizSession s, Map<String, Object> fb) {
+        double pct = s.totalQuestions > 0 ? (s.score * 100.0 / s.totalQuestions) : 0.0;
+        StringBuilder sb = new StringBuilder("{");
+        sb.append("\"completed\":true,");
+        sb.append("\"sessionId\":\"").append(escape(s.sessionId)).append("\",");
+        sb.append("\"participant\":\"").append(escape(s.participant)).append("\",");
+        sb.append("\"topic\":\"").append(escape(s.topic)).append("\",");
+        sb.append("\"score\":").append(s.score).append(",");
+        sb.append("\"totalQuestions\":").append(s.totalQuestions).append(",");
+        sb.append("\"percentage\":").append(String.format(Locale.US, "%.1f", pct));
+        if (fb != null) {
+            sb.append(",\"feedback\":{\"correct\":").append(fb.get("correct")).append(",\"correctIndex\":").append(fb.get("correctIndex")).append(",\"correctOption\":\"").append(escape(String.valueOf(fb.get("correctOption")))).append("\"}");
+        }
+        sb.append(",\"history\":[");
+        for (int i = 0; i < s.history.size(); i++) {
+            if (i > 0) sb.append(",");
+            Map<String, Object> h = s.history.get(i);
+            sb.append("{\"questionId\":\"").append(escape(String.valueOf(h.get("questionId")))).append("\",");
+            sb.append("\"prompt\":\"").append(escape(String.valueOf(h.get("prompt")))).append("\",");
+            sb.append("\"correct\":").append(h.get("correct")).append("}");
+        }
+        sb.append("]}");
+        return sb.toString();
+    }
+
+    private static String readBody(InputStream is) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        byte[] buf = new byte[2048];
+        int n;
+        while ((n = is.read(buf)) != -1) baos.write(buf, 0, n);
+        return baos.toString(StandardCharsets.UTF_8);
+    }
+
+    private static Map<String, String> parseSimpleJson(String json) {
+        Map<String, String> map = new HashMap<>();
+        if (json == null || json.isBlank()) return map;
+        String cleaned = json.trim();
+        if (cleaned.startsWith("{")) cleaned = cleaned.substring(1);
+        if (cleaned.endsWith("}")) cleaned = cleaned.substring(0, cleaned.length() - 1);
+        for (String part : cleaned.split(",")) {
+            int idx = part.indexOf(':');
+            if (idx > 0) {
+                String k = part.substring(0, idx).trim().replaceAll("^\"|\"$", "");
+                String v = part.substring(idx + 1).trim().replaceAll("^\"|\"$", "");
+                map.put(k, v);
+            }
+        }
+        return map;
+    }
+
+    private static void sendJson(HttpExchange exchange, int status, String body) throws IOException {
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+        exchange.sendResponseHeaders(status, bytes.length);
+        try (OutputStream os = exchange.getResponseBody()) { os.write(bytes); }
+    }
+
+    private static String escape(String s) {
+        if (s == null) return "";
+        return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "");
+    }
 }
